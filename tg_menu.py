@@ -244,7 +244,7 @@ def get_sessions():
     except Exception:
         return []
 
-async def resolve_entity(client, uid):
+async def resolve_entity(client, uid, verbose=True):
     """解析签到目标实体，带 iter_dialogs 兜底。
 
     顺序：
@@ -270,7 +270,8 @@ async def resolve_entity(client, uid):
             ent_username = getattr(ent, 'username', '') or ''
             if (target_id is not None and ent_id == target_id) or \
                (username and ent_username.lower() == username.lower()):
-                print(f"  🔍 [resolve] 对话列表找到实体: type={type(ent).__name__} id={ent_id}")
+                if verbose:
+                    print(f"  🔍 [resolve] 对话列表找到实体: type={type(ent).__name__} id={ent_id}")
                 return ent
     except Exception as e:
         print(f"  ⚠️ [resolve] 扫描对话列表失败: {e}")
@@ -985,7 +986,7 @@ async def do_checkin():
                     except Exception as e1:
                         # 方式3: 尝试获取实体后发送（含 iter_dialogs 扫描兜底）
                         try:
-                            entity = await resolve_entity(client, uid_str)
+                            entity = await resolve_entity(client, uid_str, verbose=False)
                             if entity is None:
                                 raise ValueError(f"无法解析实体: {uid_str}")
                             # 记录发送前的基线消息 id
@@ -997,11 +998,11 @@ async def do_checkin():
                                 pass
                             await client.send_message(entity, cmd)
                             sent_peer = entity
-                            print(f"  ✅ 发送成功（方式2）: {cmd} → {uid_str} (基线id={base_id})")
+                            print(f"  ✅ 发送成功: {cmd} → ID:{uid_str} (基线id={base_id}，缓存未命中，已扫描对话列表)")
                         except Exception as e2:
                             print(f"  ❌ 发送失败: {cmd} → {uid_str}")
-                            print(f"     错误1: {e1}")
-                            print(f"     错误2: {e2}")
+                            print(f"     直接发送: {e1}")
+                            print(f"     实体解析/重试: {e2}")
                             continue
 
                     if sent_peer is not None:
