@@ -118,9 +118,9 @@ def verify_firewall(text):
 # ==================== AI 人机验证配置 ====================
 # 当签到机器人返回无法直接解析的验证（如"找不同"）时，调用 AI 判断要点哪个按钮
 AI_VERIFY_ENABLED = True
-AI_VERIFY_URL = os.environ.get('AI_VERIFY_URL', 'https://freeshare.cc.cd/v1/chat/completions')
+AI_VERIFY_URL = os.environ.get('AI_VERIFY_URL', 'https://mh.tgshop-t.cc.cd/v1/chat/completions')
 AI_VERIFY_KEY = os.environ.get('AI_API_KEY', '')
-AI_VERIFY_MODEL = os.environ.get('AI_VERIFY_MODEL', 'agnes-3.0-flash')
+AI_VERIFY_MODEL = os.environ.get('AI_VERIFY_MODEL', 'DeepSeek-V4.1-Flash')
 AI_VERIFY_TIMEOUT = 60  # 秒（图片型验证需要更长时间）
 # ======================================================
 

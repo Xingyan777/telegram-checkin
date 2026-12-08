@@ -26,6 +26,8 @@ jobs:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_VERIFY_URL: ${{ secrets.AI_VERIFY_URL }}
+          AI_VERIFY_MODEL: ${{ secrets.AI_VERIFY_MODEL }}
           SESSION_1: ${{ secrets.SESSION_1 }}
           SESSION_2: ${{ secrets.SESSION_2 }}
           CHECKIN_TARGETS: ${{ secrets.CHECKIN_TARGETS }}
