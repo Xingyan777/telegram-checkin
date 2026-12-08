@@ -640,7 +640,10 @@ def ai_ask_verification(msg, image_b64=None):
         req = urllib.request.Request(
             AI_VERIFY_URL, data=body,
             headers={'Content-Type': 'application/json',
-                     'Authorization': 'Bearer ' + AI_VERIFY_KEY})
+                     'Authorization': 'Bearer ' + AI_VERIFY_KEY,
+                     # 部分网关（Cloudflare 等）直接拦截 Python-urllib 默认 UA，
+                     # 这里显式伪装成 curl，避免 403。
+                     'User-Agent': 'curl/8.0'})
         with urllib.request.urlopen(req, timeout=AI_VERIFY_TIMEOUT) as resp:
             data = json.loads(resp.read().decode('utf-8'))
         answer = data.get('choices', [{}])[0].get('message', {}).get('content', '').strip()
