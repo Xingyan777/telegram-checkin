@@ -495,7 +495,8 @@ def view_checkin_targets():
     print("-"*60)
     for i, target in enumerate(targets, 1):
         print(f"  {i}. 命令: {target['cmd']}")
-        print(f"     ID: {target['uid']}")
+        scope = f"（仅限账号 {target['sessions']}）" if target.get('sessions') else "（全部账号）"
+        print(f"     ID: {target['uid']} {scope}")
         print("-"*60)
 
 def add_checkin_target():
@@ -612,7 +613,9 @@ def ai_ask_verification(msg, image_b64=None):
         '3. 找不同/指定水果类：click 正确按钮文字。\n'
         '4. 频道加入类（"请先加入频道...点我检测"）：click 检测按钮文字。\n'
         '5. 图片选择类（"哪个序号代表XX？"）：看图片找出正确答案，click 对应序号按钮文字。\n'
-        '要求：只输出一个合法的 JSON 对象 {"action":"click或reply","text":"..."}，不要任何解释。\n'
+        '6. 按钮列表中每项含 idx 序号（从0开始）。若多个按钮文字相同（例如多个 ⭐），'
+        '必须在 JSON 中额外返回 "index" 字段指定要点第几个按钮的 idx，例如 {"action":"click","index":3,"text":"⭐"}。\n'
+        '要求：只输出一个合法的 JSON 对象 {"action":"click或reply","text":"...","index":0}（index 可选），不要任何解释。\n'
         f'验证消息 JSON：\n{msg}\n'
         '你的回答（仅 JSON）：'
     )
@@ -662,29 +665,40 @@ def ai_ask_verification(msg, image_b64=None):
                 firewall_stats['blocked_out'] += 1
                 print(f"  🛡️ 出站拦截: {reason} | 内容: {text[:40]!r}")
                 return None
-            return {'action': action, 'text': text}
+            ret = {'action': action, 'text': text}
+            idx = obj.get('index')
+            if isinstance(idx, int) and not isinstance(idx, bool):
+                ret['index'] = idx
+            return ret
         return None
     except Exception as e:
         print(f"  ⚠️ AI 调用失败: {e}")
         return None
 
-async def click_button(client, peer, msg, btn, remark=''):
-    """点击验证按钮，返回是否成功。
+CB_FAIL_HINT_KEYWORDS = (
+    '未加入', '失败', '错误', '不正确', '答错', '再试', '重试',
+    '不对', '未通过', '无效', '过期',
+)
 
-    判定规则（关键）：
-    - 内联回调按钮 KeyboardButtonCallback（无论 data 是否读得到）：
-      一律用 GetBotCallbackAnswerRequest 触发回调——这是机器人唯一认的"点击"方式。
-      注意：Actions 环境可能因 Telethon 版本差异导致 getattr(b,'data') 拿不到，
-      但只要按钮类型是 KeyboardButtonCallback，就按回调点击（data 为空时传 None 即可）。
-    - 其他类型按钮（KeyboardButton/KeyboardButtonUrl/KeyboardButtonSwitchInline 等）：
-      不属于验证回调，不应点击；仅当它是普通键盘按钮且需要发送文字时由调用方处理。
+
+async def click_button(client, peer, msg, btn, remark=''):
+    """点击验证按钮，返回 (ok: bool, hint: str)。
+
+    关键修复：
+    - 回调请求不抛异常 ≠ 验证通过：若回调返回 message 含"未加入/失败/错误"等提示，
+      返回 ok=False 并带上 hint，避免上层误报"人机验证处理完成"。
+    - Url / SwitchInline / Buy 等按钮不是验证回调，不触发 GetBotCallbackAnswerRequest。
     """
     try:
-        btn_text = getattr(btn, 'text', '')
+        btn_text = getattr(btn, 'text', '') or ''
         btype = type(btn).__name__
         data = getattr(btn, 'data', None)
-        # 兼容不同 Telethon 版本的回调按钮命名变体（KeyboardButtonCallback / KeyboardInlineButton）
-        is_callback = ('Callback' in btype or 'Inline' in btype) or (data is not None)
+
+        if any(x in btype for x in ('Url', 'Switch', 'Buy', 'Game')):
+            print(f"  ⚠️ [{remark}] 按钮类型 {btype} 非验证回调，跳过点击")
+            return False, ''
+
+        is_callback = ('Callback' in btype or btype == 'KeyboardInlineButton') or (data is not None)
 
         if is_callback:
             print(f"  🕹️ [{remark}] 点击内联回调按钮({btype}): {btn_text}")
@@ -693,39 +707,60 @@ async def click_button(client, peer, msg, btn, remark=''):
                 msg_id=msg.id,
                 data=data,
             ))
+            hint = getattr(result, 'message', None) or ''
             if result:
-                hint = getattr(result, 'message', None)
-                print(f"  ✅ [{remark}] 回调已触发: {hint or ''}")
-            return True
-        # 非回调按钮：仅支持普通键盘按钮（KeyboardButton），发送按钮文字等价点击；
-        # URL/switch 等按钮无法点击，直接返回 False
+                print(f"  ✅ [{remark}] 回调已触发: {hint}")
+            if hint and any(k in hint for k in CB_FAIL_HINT_KEYWORDS):
+                print(f"  ⚠️ [{remark}] 回调提示验证未通过: {hint}")
+                return False, hint
+            return True, hint
+
         if btn_text and btype == 'KeyboardButton':
             await client.send_message(peer, btn_text)
             print(f"  🖱️ [{remark}] 点击普通按钮(发送): {btn_text}")
-            return True
+            return True, ''
         print(f"  ⚠️ [{remark}] 按钮类型 {btype} 不支持点击")
-        return False
+        return False, ''
     except Exception as e:
         print(f"  ⚠️ [{remark}] 点击按钮失败: {e}")
-        return False
+        return False, ''
+
+
+async def try_join_channels(client, text, remark=''):
+    """回调提示"未加入频道"时，尝试自动加入消息中提到的公开频道（@username / t.me/username）。"""
+    candidates = set(re.findall(r't\.me/([A-Za-z0-9_]{4,})', text or ''))
+    candidates |= set(re.findall(r'@([A-Za-z0-9_]{4,})', text or ''))
+    joined = False
+    for name in sorted(candidates):
+        if name.lower().endswith('bot'):
+            continue
+        try:
+            await client(functions.channels.JoinChannelRequest(name))
+            print(f"  📢 [{remark}] 已自动加入公开频道: @{name}")
+            joined = True
+        except Exception as e:
+            err = str(e)
+            if 'USER_ALREADY_PARTICIPANT' in err:
+                joined = True
+            else:
+                print(f"  ℹ️ [{remark}] 加入 @{name} 未成功（跳过）: {err[:60]}")
+    return joined
+
 
 # 检测签到成功的关键词（仅用于"没有验证消息"时判断是否已签到成功）
-# 注意：不要包含宽泛英文词（如 success），避免误判跳过验证处理
 VERIFY_SUCCESS_KEYWORDS = ('签到成功', '已签到', '打卡成功', '签到完成', '今日签到', '签到记录')
 
-async def handle_verification(client, peer, remark='', resend_cmd=None, max_attempts=6, wait_secs=3, min_msg_id=None):
-    """处理人机验证：轮询等待机器人回复验证消息，把验证消息 JSON 交给 AI 判定验证方法并执行。
 
-    关键点：
-    - 验证消息检测【优先于】签到成功检测：只要发现验证消息就必须处理，
-      绝不能因为历史消息含"签到成功"字样就跳过验证；
-    - 以"验证"为关键词，检测到机器人发来含"验证"的消息即视为验证；
-    - 把该消息的完整 JSON（文本 + 按钮+data）发给 AI，由 AI 决定验证方法：
-      click=点击某个按钮 / reply=直接回复答案文本（如算术题）；
-    - 机器人回复验证消息常有数秒延迟，必须轮询等待，不能只等一次就放弃；
-    - 执行完成后：若提供 resend_cmd 则重发签到命令（验证通过后需再次触发签到）。
+async def handle_verification(client, peer, remark='', resend_cmd=None, max_attempts=6,
+                              wait_secs=3, min_msg_id=None, since_ts=None):
+    """轮询处理人机验证。
+
+    修复点：
+    - 回调返回失败提示（如未加入频道）不再误判为验证完成，并尝试自动加频道后重试一次；
+    - AI 单次调用失败不再直接 break 放弃整题（同一题最多尝试 2 次）；
+    - 同名按钮优先按 AI 返回的 index（按钮序号）定位；
+    - 除 msg.id > min_msg_id 外，兼容机器人"编辑旧消息弹验证"（edit_date 晚于发送时间也处理）。
     """
-    # 先把 peer 解析成可用的实体，避免 iter_messages 对纯数字 ID 解析失败
     entity = peer
     try:
         if isinstance(peer, str) or isinstance(peer, int):
@@ -736,23 +771,14 @@ async def handle_verification(client, peer, remark='', resend_cmd=None, max_atte
         print(f"  ⚠️ [{remark}] 解析签到目标实体失败: {e}，仍尝试直接使用原 ID")
         entity = peer
 
-    acted_any = False   # 是否已执行过点击/回复
+    acted_any = False
     no_verify_rounds = 0
-    sent_resend = False
-    processed_msg_ids = set()  # 已处理过的验证消息 ID，防止同一道题反复作答
+    processed_msg_ids = set()
+    ai_fail_counts = {}
 
     def is_real_verify_text(text):
-        """判断是否为真正的人机验证消息 —— 交给关键词防火墙统一裁决。
-
-        规则与判定顺序见文件顶部 verify_firewall()：
-        反向关键词优先拒绝，再要求命中正向关键词。
-
-        例外：命中签到成功关键词的消息直接放行（不计入拦截）。
-        这类消息需要被后续的成功检测看到，防火墙不应吞掉它，
-        否则成功判定可能因为在过滤阶段就被丢弃而失效。
-        """
         if text and any(k in text for k in VERIFY_SUCCESS_KEYWORDS):
-            return False  # 不是验证题，但也不算被防火墙拦截
+            return False
         passed, reason = verify_firewall(text)
         if passed:
             firewall_stats['passed'] += 1
@@ -761,10 +787,8 @@ async def handle_verification(client, peer, remark='', resend_cmd=None, max_atte
             print(f"  🛡️ [{remark}] 入站拦截: {reason} | 文本: {text[:40]!r}")
         return passed
 
-    # 序列化一条消息为传给 AI 的 JSON（含文本、按钮文字、按钮 data 的 base64 与类型名）
     def serialize_msg(msg):
         info = {'text': msg.text or ''}
-        # 检测消息是否含图片（photo 属性）
         photo = getattr(msg, 'photo', None)
         info['has_photo'] = photo is not None
         markup = getattr(msg, 'reply_markup', None)
@@ -774,11 +798,9 @@ async def handle_verification(client, peer, remark='', resend_cmd=None, max_atte
                 for b in row.buttons:
                     bd = getattr(b, 'data', None)
                     btype = type(b).__name__
-                    # 内联回调按钮（KeyboardButtonCallback / KeyboardInlineButton 等命名变体）
-                    # 即使 data 暂时读不到也必须标记为回调，避免 AI 误判为普通按钮而走 reply
-                    # 发送文字（机器人不认文字，只认回调点击）
                     is_callback = ('Callback' in btype or 'Inline' in btype) or (bd is not None)
                     btns.append({
+                        'idx': len(btns),
                         'text': getattr(b, 'text', ''),
                         'data_b64': base64.b64encode(bd).decode() if bd else None,
                         'type': btype,
@@ -788,46 +810,43 @@ async def handle_verification(client, peer, remark='', resend_cmd=None, max_atte
         return json.dumps(info, ensure_ascii=False), btns, photo is not None
 
     for attempt in range(1, max_attempts + 1):
-        if attempt == 1:
-            # 首次给机器人回复留时间
-            await asyncio.sleep(2)
-        else:
-            await asyncio.sleep(wait_secs)
+        await asyncio.sleep(2 if attempt == 1 else wait_secs)
 
-        # 扫描最近 10 条消息：优先找含"验证"关键词的【未处理过】的消息
         verify_msg = None
         verify_json = None
         verify_btns = []
         verify_has_photo = False
         latest_text = ''
-        async for msg in client.iter_messages(entity, limit=10):
-            # 加限制：只处理"发送签到命令之后新出现"的验证消息，
-            # 跳过历史旧验证消息（防止 bot 超时后把旧题反复翻出来点击刷屏）
-            if min_msg_id is not None and msg.id <= min_msg_id:
+
+        async for msg in client.iter_messages(entity, limit=12):
+            is_new = (min_msg_id is None or msg.id > min_msg_id)
+            if not is_new and since_ts is not None:
+                # 兼容编辑旧消息触发验证的情况
+                dt = getattr(msg, 'edit_date', None) or getattr(msg, 'date', None)
+                if dt is not None and dt.timestamp() >= since_ts - 15:
+                    is_new = True
+            if not is_new:
                 continue
+
             text = msg.text or ''
             if not text:
                 continue
             if not latest_text:
-                latest_text = text  # 最新一条有文本的消息（用于成功检测）
+                latest_text = text
 
-            if not is_real_verify_text(text):
-                continue
-            # 已处理过这条消息 → 跳过，找下一条
             if msg.id in processed_msg_ids:
+                continue
+            if not is_real_verify_text(text):
                 continue
             verify_msg = msg
             verify_json, verify_btns, verify_has_photo = serialize_msg(msg)
             break
 
-        # 有验证消息：必须处理（成功检测绝不能覆盖验证处理）
         if verify_msg is not None:
             no_verify_rounds = 0
-            processed_msg_ids.add(verify_msg.id)
             print(f"  🔍 [{remark}] 检测到验证消息(id={verify_msg.id})，交给 AI 判定验证方法...")
             print(f"     消息JSON: {verify_json}")
 
-            # 如果验证消息含图片，先下载图片转 base64
             image_b64 = None
             if verify_has_photo:
                 try:
@@ -836,20 +855,22 @@ async def handle_verification(client, peer, remark='', resend_cmd=None, max_atte
                     if buf:
                         image_b64 = base64.b64encode(buf).decode()
                         print(f"  📸 [{remark}] 图片下载成功，大小={len(buf)} bytes")
-                    else:
-                        print(f"  ⚠️ [{remark}] 图片下载返回空")
                 except Exception as e:
                     print(f"  ⚠️ [{remark}] 下载验证图片失败: {e}")
 
             act = ai_ask_verification(verify_json, image_b64=image_b64)
             if not act:
-                print(f"  ❌ [{remark}] AI 未能判定验证方法，放弃处理")
-                break
+                cnt = ai_fail_counts.get(verify_msg.id, 0) + 1
+                ai_fail_counts[verify_msg.id] = cnt
+                print(f"  ⚠️ [{remark}] AI 未能判定验证方法（第 {cnt} 次），不直接放弃，稍后重试")
+                if cnt >= 2 or attempt >= max_attempts:
+                    processed_msg_ids.add(verify_msg.id)
+                continue
 
+            processed_msg_ids.add(verify_msg.id)
             action = act['action']
             value = act['text']
 
-            # ---- 安全兜底：AI 返回 reply 但文本恰好匹配某个回调按钮 → 强制 click ----
             if action == 'reply':
                 for b in verify_btns:
                     if b.get('text') == value and b.get('callback'):
@@ -858,23 +879,30 @@ async def handle_verification(client, peer, remark='', resend_cmd=None, max_atte
                         break
 
             success = False
+            hint = ''
             if action == 'click':
-                # 找到对应文字的内联按钮并点击
-                hit = None
                 markup = getattr(verify_msg, 'reply_markup', None)
-                if markup:
-                    hit = next(
-                        (b for row in markup.rows for b in row.buttons
-                         if getattr(b, 'text', '') == value),
-                        None)
+                flat = [b for row in markup.rows for b in row.buttons] if markup else []
+                hit = None
+                idx = act.get('index')
+                if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(flat):
+                    hit = flat[idx]
+                    if getattr(hit, 'text', '') != value:
+                        print(f"  ℹ️ [{remark}] 按 AI 指定序号 idx={idx} 选择按钮（文字 {getattr(hit, 'text', '')!r}）")
+                if hit is None:
+                    hit = next((b for b in flat if getattr(b, 'text', '') == value), None)
+
                 if hit is None:
                     print(f"  ⚠️ [{remark}] AI 指定按钮 {value!r} 不在候选按钮中")
-                elif await click_button(client, entity, verify_msg, hit, remark):
-                    success = True
                 else:
-                    print(f"  ❌ [{remark}] 点击验证按钮失败")
+                    ok, hint = await click_button(client, entity, verify_msg, hit, remark)
+                    if not ok and hint and '未加入' in hint:
+                        all_txt = (verify_msg.text or '') + ' ' + ' '.join(b.get('text', '') for b in verify_btns)
+                        if await try_join_channels(client, all_txt, remark):
+                            await asyncio.sleep(1.5)
+                            ok, hint = await click_button(client, entity, verify_msg, hit, remark)
+                    success = ok
             elif action == 'reply':
-                # 直接发送文本答案（仅用于无 data 的纯键盘按钮场景）
                 try:
                     await client.send_message(entity, value)
                     print(f"  💬 [{remark}] 发送验证答案: {value}")
@@ -886,150 +914,148 @@ async def handle_verification(client, peer, remark='', resend_cmd=None, max_atte
 
             if success:
                 acted_any = True
-                # 执行成功后：若提供了签到命令且尚未重发，则重发一次
-                if resend_cmd and not sent_resend:
-                    await asyncio.sleep(1.5)
-                    try:
-                        await client.send_message(entity, resend_cmd)
-                        sent_resend = True
-                        print(f"  🔁 [{remark}] 验证通过，重新发送签到命令: {resend_cmd}")
-                    except Exception as e:
-                        print(f"  ⚠️ [{remark}] 重发签到命令失败: {e}")
-                continue  # 处理成功后进入下一轮复查是否通过/新验证
-            else:
-                # 处理失败：本轮不丢失计数，但避免无限循环
-                if attempt >= max_attempts:
-                    print(f"  ❌ [{remark}] 验证处理多次失败，放弃")
                 continue
 
-        # ---- 无验证消息（或全部已处理过） ----
+            print(f"  ⚠️ [{remark}] 本轮验证动作未生效（hint={hint!r}），继续观察后续回复")
+            continue
+
+        # ---- 无新验证消息（或全部已处理过） ----
         no_verify_rounds += 1
-        # 仅当最新一条消息明确含签到成功关键词，才判定成功
         if latest_text and any(k in latest_text for k in VERIFY_SUCCESS_KEYWORDS):
             print(f"  ✅ [{remark}] 检测到签到成功消息: {latest_text[:30]}")
             break
 
-        # 已处理过：连续 2 轮无新验证 → 视为完成；未处理过：连续 3 轮无验证 → 视为无需验证
         limit = 2 if acted_any else 3
         if no_verify_rounds >= limit:
             if acted_any:
-                print(f"  ✅ [{remark}] 人机验证处理完成")
+                print(f"  ✅ [{remark}] 人机验证处理完成（已执行动作且无新验证）")
             else:
                 print(f"  ℹ️ [{remark}] 未发现人机验证消息（可能无需验证或已签到成功）")
             break
         print(f"  ⏳ [{remark}] 等待机器人回复验证消息（第 {attempt}/{max_attempts} 轮）...")
     return acted_any
 
+
 async def do_checkin():
-    """执行签到"""
+    """执行签到，返回统计字典（供入口判断是否全部失败）。"""
+    stats = {
+        'accounts_total': 0, 'sent_ok': 0, 'sent_fail': 0,
+        'skipped': 0, 'handled_verify': 0, 'unauthorized': 0,
+    }
     targets = load_checkin_targets()
     if not targets:
         print("\n❌ 请先添加签到目标")
-        return
-    
+        return stats
+
     sessions = get_sessions()
     if not sessions:
         print("\n❌ 暂无可用账号")
-        return
-    
+        return stats
+
+    stats['accounts_total'] = len(sessions)
     config = load_config()
     current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     print(f"\n[{current_time}] 开始执行签到...")
     firewall_reset_stats()
     print("="*60)
-    
+
     for session in sessions:
         remark = config.get(session, {}).get('remark', session)
+        client = TelegramClient(session, API_ID, API_HASH)
         try:
-            client = TelegramClient(session, API_ID, API_HASH)
             await client.connect()
-            
             if not await client.is_user_authorized():
                 print(f"⚠️  [{remark}] 未授权，跳过")
+                stats['unauthorized'] += 1
                 await client.disconnect()
                 continue
-            
-            print(f"\n📱 [{remark}] 开始签到...")
 
-            # 阶段1：快速发送所有签到命令（不等待验证回复）
-            sent_targets = []  # (uid, cmd, peer)
+            print(f"\n📱 [{remark}] 开始签到...")
+            sent_targets = []
             for target in targets:
                 try:
-                    uid_str = target['uid']
+                    uid_raw = str(target['uid']).strip()
+                    uid_clean = uid_raw.lstrip('@')
                     cmd = target['cmd']
 
-                    # 目标可能限定特定账号（sessions 白名单），不匹配的跳过
                     allowed = target.get('sessions')
                     if allowed and session not in allowed:
-                        print(f"  ⏭️ 跳过 {cmd} → {uid_str}（仅限账号 {allowed}）")
+                        print(f"  ⏭️ 跳过 {cmd} → {uid_clean}（仅限账号 {allowed}）")
+                        stats['skipped'] += 1
                         continue
 
-                    # 尝试多种方式发送消息
                     sent_peer = None
-                    base_id = None  # 基线：发送命令前的最大消息 id，只处理之后新出现的验证消息
+                    base_id = None
+                    sent_ts = None
                     try:
-                        # 方式1: 直接使用数字ID
-                        if uid_str.lstrip('-').isdigit():
-                            uid = int(uid_str)
-                            # 记录发送前的基线消息 id（用于加限制：只处理新验证消息）
+                        if uid_clean.lstrip('-').isdigit():
+                            uid = int(uid_clean)
                             try:
                                 last = await client.get_messages(uid, limit=1)
                                 if last:
                                     base_id = last[0].id
                             except Exception:
                                 pass
+                            sent_ts = time.time()
                             await client.send_message(uid, cmd)
                             sent_peer = uid
                             print(f"  ✅ 发送成功: {cmd} → ID:{uid} (基线id={base_id})")
-                        # 方式2: 使用username
                         else:
-                            await client.send_message(uid_str, cmd)
-                            sent_peer = uid_str
-                            print(f"  ✅ 发送成功: {cmd} → @{uid_str}")
+                            sent_ts = time.time()
+                            await client.send_message(uid_clean, cmd)
+                            sent_peer = uid_clean
+                            print(f"  ✅ 发送成功: {cmd} → @{uid_clean}")
                     except Exception as e1:
-                        # 方式3: 尝试获取实体后发送（含 iter_dialogs 扫描兜底）
                         try:
-                            entity = await resolve_entity(client, uid_str, verbose=False)
+                            entity = await resolve_entity(client, uid_clean, verbose=False)
                             if entity is None:
-                                raise ValueError(f"无法解析实体: {uid_str}")
-                            # 记录发送前的基线消息 id
+                                raise ValueError(f"无法解析实体: {uid_clean}")
                             try:
                                 last = await client.get_messages(entity, limit=1)
                                 if last:
                                     base_id = last[0].id
                             except Exception:
                                 pass
+                            sent_ts = time.time()
                             await client.send_message(entity, cmd)
                             sent_peer = entity
-                            print(f"  ✅ 发送成功: {cmd} → ID:{uid_str} (基线id={base_id}，缓存未命中，已扫描对话列表)")
+                            print(f"  ✅ 发送成功: {cmd} → ID:{uid_clean} (基线id={base_id}，已扫描对话列表)")
                         except Exception as e2:
-                            print(f"  ❌ 发送失败: {cmd} → {uid_str}")
-                            print(f"     直接发送: {e1}")
-                            print(f"     实体解析/重试: {e2}")
+                            err_text = f"{e1} | {e2}"
+                            print(f"  ❌ 发送失败: {cmd} → {uid_clean}")
+                            if 'You blocked this user' in err_text:
+                                print("     🚫 原因：你已在 Telegram 拉黑该目标，请在 App 解除拉黑后重试")
+                            elif 'Could not find the input entity' in err_text or '无法解析实体' in err_text:
+                                print("     ℹ️ 原因：该账号无此用户缓存(access_hash)且不在对话列表，建议改用 @username 或手动私聊一次")
+                            else:
+                                print(f"     直接发送: {e1}")
+                                print(f"     实体解析/重试: {e2}")
+                            stats['sent_fail'] += 1
+                            await asyncio.sleep(1.2)
                             continue
 
                     if sent_peer is not None:
-                        sent_targets.append((uid_str, cmd, sent_peer, base_id))
-                    await asyncio.sleep(1.2)  # 发送间隔，避免触发限流
+                        sent_targets.append((uid_clean, cmd, sent_peer, base_id, sent_ts))
+                    stats['sent_ok'] += 1
+                    await asyncio.sleep(1.2)
                 except Exception as e:
+                    stats['sent_fail'] += 1
                     print(f"  ❌ 发送异常: {target.get('cmd', 'unknown')} → {target.get('uid', 'unknown')} ({e})")
 
-            # 阶段2：所有命令已发送，逐个处理可能出现的验证
-            # 机器人一般需要几秒才回复，此时处理更可能命中验证消息
-            for uid_str, cmd, sent_peer, base_id in sent_targets:
+            for uid_str, cmd, sent_peer, base_id, sent_ts in sent_targets:
                 try:
-                    # 处理验证；无论验证是否触发成功，处理完都再发一次签到命令，
-                    # 确保部分 bot 在验证后需要再次触发才会真正签到
-                    # min_msg_id=base_id：只处理发送命令后新出现的验证消息，不翻旧题
-                    handled = await handle_verification(client, sent_peer, remark, resend_cmd=None, min_msg_id=base_id)
+                    handled = await handle_verification(
+                        client, sent_peer, remark,
+                        resend_cmd=None, min_msg_id=base_id, since_ts=sent_ts,
+                    )
                     if handled:
+                        stats['handled_verify'] += 1
                         await asyncio.sleep(1.5)
                         try:
                             await client.send_message(sent_peer, cmd)
                             print(f"  🔁 [{remark}] 验证处理后重发签到命令: {cmd} → {uid_str}")
                         except Exception as e:
                             print(f"  ⚠️ [{remark}] 重发签到命令失败 {uid_str}: {e}")
-                            # 可能是实体缓存丢失，尝试用原始 ID 再发一次
                             try:
                                 raw_id = int(uid_str) if uid_str.lstrip('-').isdigit() else uid_str
                                 await client.send_message(raw_id, cmd)
@@ -1040,14 +1066,24 @@ async def do_checkin():
                     print(f"  ⚠️ [{remark}] 处理验证异常 {uid_str}: {e}")
                 await asyncio.sleep(1)
 
-            await client.disconnect()
-            
         except Exception as e:
             print(f"❌ [{remark}] 签到失败: {e}")
-    
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
     print("\n" + "="*60)
     firewall_print_stats()
+    print(
+        f"📊 本轮统计: 发送成功 {stats['sent_ok']} | 发送失败 {stats['sent_fail']} | "
+        f"白名单跳过 {stats['skipped']} | 触发验证处理 {stats['handled_verify']} | "
+        f"未授权账号 {stats['unauthorized']}/{stats['accounts_total']}"
+    )
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 签到执行完毕")
+    return stats
+
 
 def auto_checkin_worker():
     """自动签到后台线程"""

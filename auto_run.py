@@ -6,6 +6,7 @@ GitHub Actions 自动签到入口文件
 """
 
 import asyncio
+import os
 import sys
 from datetime import datetime
 
@@ -36,7 +37,10 @@ async def auto_checkin():
         print(f"👤 待签到账号: {', '.join(sessions)}")
 
         # 执行签到
-        await do_checkin()
+        stats = await do_checkin()
+        if stats is not None and stats.get('sent_ok', 0) == 0:
+            print("❌ 本轮没有任何签到命令成功发出，任务判定为失败")
+            sys.exit(1)
         
         print(f"\n{'='*60}")
         print(f"✅ 签到任务执行完毕")

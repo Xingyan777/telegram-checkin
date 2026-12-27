@@ -2,7 +2,7 @@ name: Telegram Auto Checkin
 
 on:
   schedule:
-    - cron: '0 1 * * *'  # 每天北京时间9点
+    - cron: '17 0 * * *'  # 每天北京时间08:17（避开整点拥堵）
   workflow_dispatch:  # 允许手动触发
 
 jobs:
@@ -20,6 +20,9 @@ jobs:
       - run: pip install telethon==1.44.0
 
       - run: python -c "import telethon; print('Telethon version:', telethon.__version__)"
+
+      - name: 防火墙逻辑自测
+        run: python test_firewall.py
 
       - name: 执行签到
         env:
