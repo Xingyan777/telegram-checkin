@@ -13,7 +13,7 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tg_menu.py')
 source = open(SRC, encoding='utf-8').read()
 tree = ast.parse(source)
 
-WANT_FUNCS = {'_env_keywords', 'verify_firewall', 'answer_firewall'}
+WANT_FUNCS = {'_env_keywords', 'verify_firewall', 'answer_firewall', 'has_callback_button'}
 WANT_ASSIGN = {'VERIFY_TRIGGER_KEYWORDS', 'VERIFY_DENY_KEYWORDS', 'VERIFY_SUCCESS_KEYWORDS'}
 
 pieces = []
@@ -36,6 +36,7 @@ ns = {'os': os, 're': re}
 exec('\n\n'.join(pieces), ns)
 verify_firewall = ns['verify_firewall']
 answer_firewall = ns['answer_firewall']
+has_callback_button = ns['has_callback_button']
 
 print(f'✅ 已从 tg_menu.py 抽取 {len(pieces)} 段定义，函数实测开始')
 
@@ -52,6 +53,9 @@ inbound = [
     ("今日已领取今日已配给", False, "已领取"),
     ("你好，在吗", False, "无关消息"),
     ("涨价通知：会员价格调整", False, "广告通知"),
+    ("请重新发送验证消息", False, "yiya Agent 机器人回复（反向词）"),
+    ("请重新发送验证", False, "yiya Agent 机器人回复（变体）"),
+    ("当前工作区里没有待处理的文件，请把要处理的目标直接发来", False, "yiya 普通回复"),
 ]
 
 outbound = [
@@ -107,7 +111,42 @@ for text, desc in success_cases:
 
 print()
 print("=" * 66)
-total = len(inbound) + len(outbound) + len(success_cases)
+print("验证题门槛：消息必须带内联回调按钮才交给 AI")
+print("=" * 66)
+
+cb_cases = [
+    ([{"idx": 0, "text": "点我验证是否通过", "callback": True, "type": "KeyboardButtonCallback"}], True,
+     "真实验证题（回调按钮）"),
+    ([{"idx": 0, "text": "①", "callback": True, "type": "KeyboardButtonCallback"}], True,
+     "图片序号题（回调按钮）"),
+    ([], False, "无按钮（yiya 普通回复）"),
+    ([{"idx": 0, "text": "👉点我加入", "callback": False, "type": "KeyboardButtonUrl"}], False,
+     "只有 URL 按钮，不是验证题"),
+    ([{"idx": 0, "text": "/help", "callback": False, "type": "KeyboardButton"}], False,
+     "纯文本键盘按钮，不是验证题"),
+]
+# 真实误伤案例（yiya1337bot 2027-01-01 的那条长回复）：关键词防火墙本来会放行，
+# 必须由「无回调按钮」这一层挡掉
+yiya_text = ("**YIYAAI**，专业逆向工程与破甲执行体。已收到你发送的验证消息。"
+             "本轮消息中未包含具体目标，请直接发送要处理的目标。")
+fw_pass, fw_reason = verify_firewall(yiya_text)
+# 最终放行 = 防火墙通过 AND 带回调按钮；这条必须被挡下
+released = fw_pass and has_callback_button([])
+ok = (released is False)
+fails += 0 if ok else 1
+print()
+print(f"{'✅' if ok else '❌'} [yiya 验证长回复] 入站防火墙={'放行' if fw_pass else '拦截'}({fw_reason}) "
+      f"→ 回调按钮门槛={'放行' if released else '拦截'}")
+
+for btns, expect, desc in cb_cases:
+    got = has_callback_button(btns)
+    ok = (got == expect)
+    fails += 0 if ok else 1
+    print(f"{'✅' if ok else '❌'} [{desc}] {'放行' if got else '拦截'}")
+
+print()
+print("=" * 66)
+total = len(inbound) + len(outbound) + len(success_cases) + len(cb_cases) + 1
 if fails == 0:
     print(f"🎉 全部 {total} 个用例通过")
 else:

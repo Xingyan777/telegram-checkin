@@ -46,6 +46,8 @@ VERIFY_TRIGGER_KEYWORDS = (
 VERIFY_DENY_KEYWORDS = (
     '严格验证', '无需验证', '不需要验证', '今日已配给', '今日已领取',
     '一键分享', '独家算法', '远超同行', '邀请好友', '已签到成功',
+    # AI Agent 机器人在被误当成验证题后反复回这类话，必须挡在入站
+    '重新发送验证消息', '重新发送验证', '请重新发送验证',
 )
 
 
@@ -114,6 +116,30 @@ def verify_firewall(text):
         return False, '疑似宣传文案（严格验证且无人机字样）'
 
     return True, f'命中正向关键词 {trigger_hits}'
+
+
+# 人机验证题一定是「点按钮」作答：消息里必须有内联回调按钮。
+# 纯文本（或完全无按钮）的回复即使带“验证”字样也不是验证题——例如 YIYAAI
+# 这类 AI Agent 机器人（@yiya1337bot）的普通回复同样含“验证”二字，
+# 交给 AI 会让 AI 往对话里回自由文本、触发对方 LLM 多轮计费，白烧积分。
+VERIFY_REQUIRE_CALLBACK_BUTTON = (
+    os.environ.get('VERIFY_REQUIRE_CALLBACK_BUTTON', '1').strip().lower()
+    not in ('0', 'false', 'no', 'off')
+)
+
+
+def has_callback_button(btns):
+    """验证题候选消息必须至少带一个内联回调按钮（KeyboardButtonCallback）。
+
+    btns 可以是 serialize_msg 产出的 dict 列表，也可以是 Telethon 按钮对象列表。
+    """
+    for b in btns or []:
+        if isinstance(b, dict):
+            if b.get('callback'):
+                return True
+        elif getattr(b, 'callback', False):
+            return True
+    return False
 
 # ==================== AI 人机验证配置 ====================
 # 当签到机器人返回无法直接解析的验证（如"找不同"）时，调用 AI 判断要点哪个按钮
@@ -775,6 +801,10 @@ async def handle_verification(client, peer, remark='', resend_cmd=None, max_atte
     no_verify_rounds = 0
     processed_msg_ids = set()
     ai_fail_counts = {}
+    # 一次 handle_verification 里最多允许往对话里回 2 条自由文本（AI 答题）。
+    # 防止再出现「脚本回复 → 机器人再回含『验证』的文本 → 脚本再回复」的
+    # 死循环把对方 LLM 计费刷爆（2026-12-27 ~ 2027-01-01 共白烧约 41 积分）。
+    reply_budget = 2
 
     def is_real_verify_text(text):
         if text and any(k in text for k in VERIFY_SUCCESS_KEYWORDS):
@@ -819,7 +849,12 @@ async def handle_verification(client, peer, remark='', resend_cmd=None, max_atte
         latest_text = ''
 
         async for msg in client.iter_messages(entity, limit=12):
-            is_new = (min_msg_id is None or msg.id > min_msg_id)
+            # 没有基线 id 时（例如历史遗留调用）只按时间窗口判断，
+            # 绝不把「min_msg_id=None」当成「所有消息都是新的」
+            if min_msg_id is not None:
+                is_new = msg.id > min_msg_id
+            else:
+                is_new = False
             if not is_new and since_ts is not None:
                 # 兼容编辑旧消息触发验证的情况
                 dt = getattr(msg, 'edit_date', None) or getattr(msg, 'date', None)
@@ -838,8 +873,14 @@ async def handle_verification(client, peer, remark='', resend_cmd=None, max_atte
                 continue
             if not is_real_verify_text(text):
                 continue
+            v_json, v_btns, v_photo = serialize_msg(msg)
+            if VERIFY_REQUIRE_CALLBACK_BUTTON and not has_callback_button(v_btns):
+                # 无回调按钮 → 不是人机验证题（AI Agent 机器人的普通回复）
+                firewall_stats['blocked_in'] += 1
+                print(f"  🛡️ [{remark}] 入站拦截: 无回调按钮（非验证题，不交 AI） | 文本: {text[:40]!r}")
+                continue
             verify_msg = msg
-            verify_json, verify_btns, verify_has_photo = serialize_msg(msg)
+            verify_json, verify_btns, verify_has_photo = v_json, v_btns, v_photo
             break
 
         if verify_msg is not None:
@@ -903,9 +944,14 @@ async def handle_verification(client, peer, remark='', resend_cmd=None, max_atte
                             ok, hint = await click_button(client, entity, verify_msg, hit, remark)
                     success = ok
             elif action == 'reply':
+                if reply_budget <= 0:
+                    print(f"  🛑 [{remark}] 本轮自由文本回复额度已用尽，放弃该题（防刷积分死循环）")
+                    processed_msg_ids.add(verify_msg.id)
+                    continue
+                reply_budget -= 1
                 try:
                     await client.send_message(entity, value)
-                    print(f"  💬 [{remark}] 发送验证答案: {value}")
+                    print(f"  💬 [{remark}] 发送验证答案: {value}（剩 {reply_budget} 条额度）")
                     success = True
                 except Exception as e:
                     print(f"  ⚠️ [{remark}] 发送验证答案失败: {e}")
@@ -1001,10 +1047,21 @@ async def do_checkin():
                             sent_peer = uid
                             print(f"  ✅ 发送成功: {cmd} → ID:{uid} (基线id={base_id})")
                         else:
+                            # @username 目标：先解析实体再取基线 id，
+                            # 否则 min_msg_id=None 会让验证轮询把整段历史消息都当成新消息
+                            ent_u = await resolve_entity(client, uid_clean, verbose=False)
+                            if ent_u is None:
+                                raise ValueError(f"无法解析实体: {uid_clean}")
+                            try:
+                                last = await client.get_messages(ent_u, limit=1)
+                                if last:
+                                    base_id = last[0].id
+                            except Exception:
+                                pass
                             sent_ts = time.time()
-                            await client.send_message(uid_clean, cmd)
-                            sent_peer = uid_clean
-                            print(f"  ✅ 发送成功: {cmd} → @{uid_clean}")
+                            await client.send_message(ent_u, cmd)
+                            sent_peer = ent_u
+                            print(f"  ✅ 发送成功: {cmd} → @{uid_clean} (基线id={base_id})")
                     except Exception as e1:
                         try:
                             entity = await resolve_entity(client, uid_clean, verbose=False)
