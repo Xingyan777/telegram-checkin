@@ -1050,17 +1050,16 @@ async def do_checkin():
                             # @username 目标：先解析实体再取基线 id，
                             # 否则 min_msg_id=None 会让验证轮询把整段历史消息都当成新消息
                             ent_u = await resolve_entity(client, uid_clean, verbose=False)
-                            if ent_u is None:
-                                raise ValueError(f"无法解析实体: {uid_clean}")
-                            try:
-                                last = await client.get_messages(ent_u, limit=1)
-                                if last:
-                                    base_id = last[0].id
-                            except Exception:
-                                pass
+                            if ent_u is not None:
+                                try:
+                                    last = await client.get_messages(ent_u, limit=1)
+                                    if last:
+                                        base_id = last[0].id
+                                except Exception:
+                                    pass
                             sent_ts = time.time()
-                            await client.send_message(ent_u, cmd)
-                            sent_peer = ent_u
+                            await client.send_message(ent_u or uid_clean, cmd)
+                            sent_peer = ent_u or uid_clean
                             print(f"  ✅ 发送成功: {cmd} → @{uid_clean} (基线id={base_id})")
                     except Exception as e1:
                         try:
